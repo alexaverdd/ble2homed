@@ -14,7 +14,6 @@ import (
 
 	"github.com/avaksru/ble2homed/internal/ble"
 	"github.com/avaksru/ble2homed/internal/config"
-	"github.com/avaksru/ble2homed/internal/discovery"
 	"github.com/avaksru/ble2homed/internal/history"
 	"github.com/avaksru/ble2homed/internal/mqtt"
 	"github.com/avaksru/ble2homed/internal/parser"
@@ -137,9 +136,6 @@ func run(ctx context.Context, cfg *types.Config) error {
 		return fmt.Errorf("failed to load known devices from database: %w", err)
 	}
 
-	// 4. Создаем discovery
-	hadiscovery := discovery.NewDiscovery(mqttClient, log.Logger)
-
 	// 4. Создаем history manager
 	historyConfig := history.HistoryConfig{
 		Enabled:   cfg.History.Enabled,
@@ -160,6 +156,8 @@ func run(ctx context.Context, cfg *types.Config) error {
 		if err := subscriber.SubscribeCommands(commandHandler); err != nil {
 			log.Error().Err(err).Msg("Failed to subscribe to command topics on MQTT reconnect")
 		}
+		// После переподключения брокер мог потерять retained-статусы.
+		publisher.ResetPresenceState()
 	})
 
 	// Подключаемся к MQTT с повторными попятками
@@ -169,7 +167,7 @@ func run(ctx context.Context, cfg *types.Config) error {
 	defer mqttClient.Disconnect()
 
 	// Публикуем expose на старте для всех известных устройств из базы данных
-	for mac := range cfg.KnownDevices {
+	for _, mac := range publisher.KnownDeviceMACs() {
 		if err := publisher.PublishStartupExpose(mac); err != nil {
 			log.Warn().Err(err).Str("mac", mac).Msg("Failed to publish startup expose")
 		} else {
@@ -182,46 +180,42 @@ func run(ctx context.Context, cfg *types.Config) error {
 	//if err != nil {
 	//	return fmt.Errorf("failed to create BLE scanner: %w", err)
 	//}
-    var scanner *ble.Scanner
+	var scanner *ble.Scanner
 	var err error
-const maxAttempts = 30
-for attempt := 1; attempt <= maxAttempts; attempt++ {
-    scanner, err = ble.NewScanner(&cfg.BLE, log.Logger)
-    if err == nil {
-        if attempt > 1 {
-            log.Info().Int("attempt", attempt).Msg("BLE scanner created after retry")
-        }
-        break
-    }
-    log.Warn().Err(err).Int("attempt", attempt).Int("max", maxAttempts).
-        Msg("Failed to create BLE scanner, retrying in 5s")
-    select {
-    case <-ctx.Done():
-        return ctx.Err()
-    case <-time.After(5 * time.Second):
-    }
-}
-if scanner == nil {
-    return fmt.Errorf("failed to create BLE scanner after %d attempts: %w", maxAttempts, err)
-}
+	const maxAttempts = 30
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		scanner, err = ble.NewScanner(&cfg.BLE, log.Logger)
+		if err == nil {
+			if attempt > 1 {
+				log.Info().Int("attempt", attempt).Msg("BLE scanner created after retry")
+			}
+			break
+		}
+		log.Warn().Err(err).Int("attempt", attempt).Int("max", maxAttempts).
+			Msg("Failed to create BLE scanner, retrying in 5s")
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(5 * time.Second):
+		}
+	}
+	if scanner == nil {
+		return fmt.Errorf("failed to create BLE scanner after %d attempts: %w", maxAttempts, err)
+	}
 	// Обработчик advertising данных
 	scanner.SetAdvertisementHandler(func(adv types.Advertisement) {
 		// Фильтр: если permitJoin = false, парсим только из базы известных устройств
 		if !publisher.ShouldProcessAdvertisement(adv.Addr) {
-			log.Debug().
-				Str("mac", adv.Addr).
-				Msg("Skipping unknown device (permitJoin=false)")
+			if zerolog.GlobalLevel() <= zerolog.DebugLevel {
+				log.Debug().
+					Str("mac", adv.Addr).
+					Msg("Skipping unknown device (permitJoin=false)")
+			}
 			return
 		}
 
 		// Парсим данные с поддержкой bindkey для Xiaomi устройств
-		parsed := parser.ParseBLEDataWithBindKey(adv, &cfg.BLE, func(mac string) string {
-			normalizedMAC := types.NormalizeMACForTopic(mac)
-			if device, exists := cfg.KnownDevices[normalizedMAC]; exists {
-				return device.BindKey
-			}
-			return ""
-		})
+		parsed := parser.ParseBLEDataWithBindKey(adv, &cfg.BLE, publisher.GetBindKey)
 
 		log.Debug().
 			Str("mac", adv.Addr).
@@ -231,15 +225,9 @@ if scanner == nil {
 			Msg("BLE advertisement processed")
 
 		// Публикуем через publisher
-		wasNew := publisher.IsDeviceNew(adv.Addr)
 		if err := publisher.PublishAdvertisement(adv.Addr, adv, parsed); err != nil {
 			log.Error().Err(err).Str("mac", adv.Addr).Msg("Failed to publish advertisement")
 			return
-		}
-
-		// Если это новое устройство, сразу публикуем обновленный BLE статус
-		if wasNew {
-			publisher.PublishBleStatusIfChanged()
 		}
 
 		// Добавляем в историю
@@ -251,11 +239,6 @@ if scanner == nil {
 			}
 		}
 
-		// Публикация discovery (периодически)
-		device, exists := publisher.GetDevice(adv.Addr)
-		if exists {
-			hadiscovery.PublishDiscovery(device, cfg.Publish.BasePrefix)
-		}
 	})
 
 	// Запускаем BLE сканер
@@ -271,14 +254,11 @@ if scanner == nil {
 	}
 	defer webServer.Stop()
 
-	// 8. Публикуем availability
-	hadiscovery.PublishAvailability(cfg.Publish.BasePrefix)
-
-	// 9. Периодические задачи
+	// 8. Периодические задачи
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		periodicTasks(ctx, publisher, hadiscovery, historyManager, cfg)
+		periodicTasks(ctx, publisher, historyManager, cfg)
 	}()
 
 	log.Info().Msg("ble2homed is running")
@@ -287,11 +267,11 @@ if scanner == nil {
 }
 
 // periodicTasks — периодические задачи
-func periodicTasks(ctx context.Context, publisher *mqtt.Publisher, hadiscovery *discovery.Discovery, historyManager *history.Manager, cfg *types.Config) {
+func periodicTasks(ctx context.Context, publisher *mqtt.Publisher, historyManager *history.Manager, cfg *types.Config) {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 
-	historyTicker := time.NewTicker(10 * time.Second)
+	historyTicker := time.NewTicker(60 * time.Second)
 	defer historyTicker.Stop()
 
 	bleStatusTicker := time.NewTicker(60 * time.Second)
@@ -305,12 +285,6 @@ func periodicTasks(ctx context.Context, publisher *mqtt.Publisher, hadiscovery *
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			// Публикация discovery для всех устройств
-			for _, device := range publisher.GetAllDevices() {
-				hadiscovery.PublishDiscovery(device, cfg.Publish.BasePrefix)
-			}
-			// Публикация availability
-			hadiscovery.PublishAvailability(cfg.Publish.BasePrefix)
 			// Проверка устройств на offline по presence_timeout
 			publisher.CheckOfflineDevices()
 
@@ -319,15 +293,17 @@ func periodicTasks(ctx context.Context, publisher *mqtt.Publisher, hadiscovery *
 			publisher.PublishBleStatusIfChanged()
 
 		case <-historyTicker.C:
+			if !cfg.History.Enabled {
+				continue
+			}
 			// Публикация исторических данных
-			for mac, device := range publisher.GetAllDevices() {
+			for mac := range publisher.GetAllDevices() {
 				averages := historyManager.GetAllAverages(mac)
 				for field, intervals := range averages {
 					for interval, avg := range intervals {
 						publisher.PublishHistoryValue(mac, field, interval, avg)
 					}
 				}
-				_ = device
 			}
 
 		case <-cleanupTicker.C:

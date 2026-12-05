@@ -85,11 +85,10 @@ type Scanner struct {
 	mu             sync.RWMutex
 	running        bool
 	cancel         context.CancelFunc
-	macCache       sync.Map                  // lock-free кэш нормализованных MAC-адресов
-	advPool        sync.Pool                 // пул объектов Advertisement
-	bytesPool      sync.Pool                 // пул байтовых буферов для manufacturer data
-	lastAdvTime    atomic.Pointer[time.Time] // время последнего пакета (lock-free)
-	lastDeviceTime *shardedTimeMap           // сегментированная карта дедубликации
+	macCache       sync.Map        // lock-free кэш нормализованных MAC-адресов
+	advPool        sync.Pool       // пул объектов Advertisement
+	lastAdvTime    atomic.Int64    // время последнего пакета, UnixNano
+	lastDeviceTime *shardedTimeMap // сегментированная карта дедубликации
 	watchdogCancel context.CancelFunc
 	debugEnabled   bool
 	recoveryCount  atomic.Int32  // количество последовательных неудачных восстановлений
@@ -128,14 +127,8 @@ func NewScanner(config *types.BLEConfig, logger zerolog.Logger) (*Scanner, error
 				return &types.Advertisement{}
 			},
 		},
-		bytesPool: sync.Pool{
-			New: func() interface{} {
-				buf := make([]byte, 0, 128)
-				return &buf
-			},
-		},
 	}
-	s.lastAdvTime.Store(&now)
+	s.lastAdvTime.Store(now.UnixNano())
 
 	return s, nil
 }
@@ -298,6 +291,10 @@ func (s *Scanner) doScan(ctx context.Context) error {
 	}
 	defer scanCancel()
 
+	// Чистим устаревшие записи дедупликации, чтобы случайные MAC-адреса
+	// не накапливались в памяти бесконечно.
+	s.lastDeviceTime.Cleanup(time.Now().Add(-time.Hour))
+
 	// Обработчик advertising пакетов
 	advHandler := func(adapter *bluetooth.Adapter, scanResult bluetooth.ScanResult) {
 		// Проверяем фильтр MAC-адресов с кэшированием
@@ -310,7 +307,11 @@ func (s *Scanner) doScan(ctx context.Context) error {
 		}
 
 		// ✅ Фильтр по минимальному RSSI
-		if int(scanResult.RSSI) < -90 {
+		minRSSI := s.config.MinRSSI
+		if minRSSI == 0 {
+			minRSSI = -90
+		}
+		if int(scanResult.RSSI) < minRSSI {
 			return
 		}
 
@@ -361,15 +362,17 @@ func (s *Scanner) doScan(ctx context.Context) error {
 			}
 		}
 
-		s.lastAdvTime.Store(&now)
+		s.lastAdvTime.Store(now.UnixNano())
 
-		s.logger.Debug().
-			Str("mac", adv.Addr).
-			Str("name", adv.Name).
-			Int("rssi", adv.RSSI).
-			Int("manufacturer_len", len(adv.Manufacturer)).
-			Int("service_data_count", len(adv.ServiceData)).
-			Msg("BLE advertisement received")
+		if s.debugEnabled {
+			s.logger.Debug().
+				Str("mac", adv.Addr).
+				Str("name", adv.Name).
+				Int("rssi", adv.RSSI).
+				Int("manufacturer_len", len(adv.Manufacturer)).
+				Int("service_data_count", len(adv.ServiceData)).
+				Msg("BLE advertisement received")
+		}
 
 		// Вызываем обработчик
 		s.mu.RLock()
@@ -606,7 +609,7 @@ func (s *Scanner) watchdogLoop(ctx context.Context) {
 			return
 		case <-checkTicker.C:
 			lastAdv := s.lastAdvTime.Load()
-			timeSinceLastAdv := time.Since(*lastAdv)
+			timeSinceLastAdv := time.Since(time.Unix(0, lastAdv))
 
 			if timeSinceLastAdv > watchdogTimeout {
 				attempts := s.recoveryCount.Add(1)
@@ -615,30 +618,35 @@ func (s *Scanner) watchdogLoop(ctx context.Context) {
 					Int32("attempt", attempts).
 					Msg("❌ NO BLE PACKETS RECEIVED FOR TOO LONG! Bluetooth stack probably hanged. Restarting adapter...")
 
-				// Шаг 1: Останавливаем сканирование
+				// Шаг 1: Останавливаем сканирование (блокировку держим недолго)
 				s.mu.Lock()
-
 				// Очищаем кэш дедубликации, чтобы после восстановления не пропустить пакеты
-				s.lastDeviceTime.Cleanup(time.Now().Add(1 * time.Hour)) // удаляем все записи
-
+				s.lastDeviceTime.Cleanup(time.Now().Add(time.Hour)) // удаляем все записи
 				if err := s.adapter.StopScan(); err != nil {
 					s.logger.Warn().Err(err).Msg("Failed to stop scan during recovery")
 				}
-				time.Sleep(500 * time.Millisecond)
+				s.mu.Unlock()
+
+				if !sleepWithContext(ctx, 500*time.Millisecond) {
+					return
+				}
 
 				// Шаг 2: Переинициализируем адаптер
+				s.mu.Lock()
 				if err := s.adapter.Enable(); err != nil {
 					s.logger.Error().Err(err).Msg("Failed to re-enable BLE adapter during recovery")
 				}
+				s.mu.Unlock()
 
-				// Шаг 3: Ждем стабилизации адаптера
-				time.Sleep(3 * time.Second)
+				// Шаг 3: Ждем стабилизации адаптера, не удерживая s.mu
+				if !sleepWithContext(ctx, 3*time.Second) {
+					return
+				}
 
 				// Шаг 4: Пробуем остановить сканирование повторно (после переинициализации)
+				s.mu.Lock()
 				s.adapter.StopScan()
-
-				now := time.Now()
-				s.lastAdvTime.Store(&now)
+				s.lastAdvTime.Store(time.Now().UnixNano())
 				s.mu.Unlock()
 
 				// Шаг 5: При множественных сбоях пробуем более агрессивное восстановление
@@ -690,11 +698,23 @@ func (s *Scanner) resetAdapterViaSystemCommand(ctx context.Context) {
 	if err := s.adapter.Enable(); err != nil {
 		s.logger.Error().Err(err).Msg("Failed to re-enable BLE adapter after system reset")
 	}
-	now := time.Now()
-	s.lastAdvTime.Store(&now)
+	s.lastAdvTime.Store(time.Now().UnixNano())
 	s.mu.Unlock()
 
 	s.logger.Info().Msg("BLE adapter system reset completed")
+}
+
+// sleepWithContext ждёт указанное время или завершается при отмене контекста.
+func sleepWithContext(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
 }
 
 // runCommand — запуск внешней команды с логированием

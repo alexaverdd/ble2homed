@@ -1,0 +1,18 @@
+# Build artifacts
+/ble2homed
+/ble2homed-debug
+/ble2homed-release
+/homed-ble
+*.exe
+*.test
+*.out
+
+# Runtime data
+database.json
+history.json
+*.log
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/

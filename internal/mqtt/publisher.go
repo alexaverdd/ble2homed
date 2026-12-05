@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/avaksru/ble2homed/pkg/types"
@@ -22,13 +23,56 @@ type Publisher struct {
 	devices             map[string]*types.Device
 	deviceCreatedTimes  map[string]time.Time // время создания каждого устройства
 	offlinePublished    map[string]bool      // флаг что оффлайн статус уже был отправлен
+	onlinePublished     map[string]time.Time // время последней публикации online
 	mu                  sync.RWMutex
-	dbMu                sync.Mutex
-	maxDevices          int // максимальное количество устройств
+	asyncCh             chan publishJob // очередь фоновой публикации
+	configMu            sync.RWMutex    // защищает KnownDevices/KnownDevicesOrder
+	dbMu                sync.RWMutex    // защищает кэш базы устройств
+	dbDevices           map[string]*dbDevice
+	dbOrder             []string
+	statusMu            sync.Mutex // сериализует публикацию status/ble
+	statusPublishMu     sync.Mutex // сохраняет порядок online/offline статусов
+	maxDevices          int        // максимальное количество устройств
 	version             string
-	permitJoin          bool
+	permitJoin          atomic.Bool
 	lastBleStatusHash   string // хэш последнего опубликованного status/ble
 	lastDeviceAddedTime time.Time
+}
+
+// publishJob — задача для фоновой MQTT-публикации.
+type publishJob struct {
+	topic            string
+	payload          []byte
+	retain           bool
+	skipIfOfflineMAC string
+	onSuccess        func()
+}
+
+// onlineHeartbeatInterval — как часто повторять retained-статус online,
+// если устройство постоянно присылает пакеты.
+const onlineHeartbeatInterval = 30 * time.Second
+
+// onlineHeartbeatFor подбирает интервал heartbeat так, чтобы lastSeen
+// гарантированно обновлялся до истечения presence_timeout устройства.
+func (p *Publisher) onlineHeartbeatFor(mac string) time.Duration {
+	p.configMu.RLock()
+	timeout := p.config.PresenceTimeout
+	if knownDevice, ok := p.config.KnownDevices[mac]; ok && knownDevice.PresenceTimeout > 0 {
+		timeout = knownDevice.PresenceTimeout
+	}
+	p.configMu.RUnlock()
+
+	heartbeat := onlineHeartbeatInterval
+	if timeout > 0 {
+		candidate := time.Duration(timeout) * time.Second / 2
+		if candidate < heartbeat {
+			heartbeat = candidate
+		}
+	}
+	if heartbeat < time.Second {
+		heartbeat = time.Second
+	}
+	return heartbeat
 }
 
 // NewPublisher — создание нового publisher
@@ -53,17 +97,78 @@ func NewPublisher(client *Client, config *types.Config, logger zerolog.Logger, v
 		devices:            make(map[string]*types.Device),
 		deviceCreatedTimes: make(map[string]time.Time),
 		offlinePublished:   make(map[string]bool),
+		onlinePublished:    make(map[string]time.Time),
+		asyncCh:            make(chan publishJob, 1024),
+		dbDevices:          make(map[string]*dbDevice),
 		maxDevices:         maxDevices,
 		version:            version,
-		permitJoin:         !config.OnlyKnownDevices,
+	}
+	publisher.permitJoin.Store(!config.OnlyKnownDevices)
+	go publisher.runAsyncPublisher()
+
+	// ✅ Загружаем базу устройств в память ОДИН РАЗ при старте.
+	// Дальше все чтения идут из памяти, а на диск пишем только при изменениях.
+	if err := publisher.initDeviceDatabase(); err != nil {
+		publisher.logger.Warn().Err(err).Msg("Failed to load device database at startup")
 	}
 
-	// ✅ Загружаем все устройства из базы данных ОДИН РАЗ при старте
 	if err := publisher.loadKnownDevicesFromDatabase(); err != nil {
 		publisher.logger.Warn().Err(err).Msg("Failed to load known devices from database at startup")
 	}
 
 	return publisher
+}
+
+// publishAsync ставит сообщение в очередь фоновой публикации.
+// Если очередь переполнена, сообщение отбрасывается: для телеметрии
+// важнее не блокировать BLE-сканер, чем доставить устаревший пакет.
+func (p *Publisher) publishAsync(topic string, payload []byte, retain bool) {
+	p.enqueue(publishJob{topic: topic, payload: payload, retain: retain})
+}
+
+func (p *Publisher) enqueue(job publishJob) bool {
+	select {
+	case p.asyncCh <- job:
+		return true
+	default:
+		p.logger.Debug().Str("topic", job.topic).Msg("Publish queue is full, dropping message")
+		return false
+	}
+}
+
+// runAsyncPublisher — единственный воркер фоновой публикации.
+func (p *Publisher) runAsyncPublisher() {
+	for job := range p.asyncCh {
+		// Если устройство уже успело уйти в offline, устаревший online
+		// не должен перезаписать retained-статус.
+		if job.skipIfOfflineMAC != "" {
+			p.statusPublishMu.Lock()
+			device, exists := p.GetDevice(job.skipIfOfflineMAC)
+			if !exists || !device.IsOnline() {
+				p.statusPublishMu.Unlock()
+				continue
+			}
+			err := p.client.PublishJSON(job.topic, job.payload, job.retain)
+			p.statusPublishMu.Unlock()
+
+			if err != nil {
+				p.logger.Warn().Err(err).Str("topic", job.topic).Msg("Async publish failed")
+				continue
+			}
+			if job.onSuccess != nil {
+				job.onSuccess()
+			}
+			continue
+		}
+
+		if err := p.client.PublishJSON(job.topic, job.payload, job.retain); err != nil {
+			p.logger.Warn().Err(err).Str("topic", job.topic).Msg("Async publish failed")
+			continue
+		}
+		if job.onSuccess != nil {
+			job.onSuccess()
+		}
+	}
 }
 
 func getLogLevel(level string) zerolog.Level {
@@ -122,6 +227,8 @@ func (p *Publisher) GetDevice(identifier string) (*types.Device, bool) {
 	}
 
 	// Если не найдено - ищем по настроенному имени
+	p.configMu.RLock()
+	defer p.configMu.RUnlock()
 	for mac, knownDevice := range p.config.KnownDevices {
 		if knownDevice.Name != "" && strings.EqualFold(knownDevice.Name, identifier) {
 			if device, exists := p.devices[mac]; exists {
@@ -133,22 +240,31 @@ func (p *Publisher) GetDevice(identifier string) (*types.Device, bool) {
 	return nil, false
 }
 
+// findDeviceByIdentifier должен вызываться с удерживаемым p.mu.
 func (p *Publisher) findDeviceByIdentifier(identifier string) (string, *types.Device) {
 	normalizedID := types.NormalizeMACForTopic(identifier)
 	if device, exists := p.devices[normalizedID]; exists {
 		return normalizedID, device
 	}
 
-	if _, exists := p.config.KnownDevices[normalizedID]; exists {
+	p.configMu.RLock()
+	_, isKnown := p.config.KnownDevices[normalizedID]
+	p.configMu.RUnlock()
+	if isKnown {
 		return normalizedID, nil
 	}
 
 	for mac, device := range p.devices {
-		if knownDevice, exists := p.config.KnownDevices[mac]; exists && knownDevice.Name != "" && strings.EqualFold(knownDevice.Name, identifier) {
+		p.configMu.RLock()
+		knownDevice, exists := p.config.KnownDevices[mac]
+		p.configMu.RUnlock()
+		if exists && knownDevice.Name != "" && strings.EqualFold(knownDevice.Name, identifier) {
 			return mac, device
 		}
 	}
 
+	p.configMu.RLock()
+	defer p.configMu.RUnlock()
 	for mac, knownDevice := range p.config.KnownDevices {
 		if knownDevice.Name != "" && strings.EqualFold(knownDevice.Name, identifier) {
 			return mac, nil
@@ -169,7 +285,11 @@ func (p *Publisher) RemoveDevice(identifier string) (string, error) {
 
 	delete(p.devices, mac)
 	delete(p.deviceCreatedTimes, mac)
+	delete(p.onlinePublished, mac)
+	delete(p.offlinePublished, mac)
+	lastExposeHash.Delete(mac)
 
+	p.configMu.Lock()
 	if p.config.KnownDevices != nil {
 		if _, exists := p.config.KnownDevices[mac]; exists {
 			delete(p.config.KnownDevices, mac)
@@ -181,6 +301,7 @@ func (p *Publisher) RemoveDevice(identifier string) (string, error) {
 			}
 		}
 	}
+	p.configMu.Unlock()
 
 	if err := p.removeDeviceFromDatabase(mac); err != nil {
 		return "", err
@@ -190,11 +311,6 @@ func (p *Publisher) RemoveDevice(identifier string) (string, error) {
 }
 
 func (p *Publisher) removeDeviceFromDatabase(mac string) error {
-	db, err := p.loadDeviceDatabase()
-	if err != nil {
-		return err
-	}
-
 	normalizedID := types.NormalizeMACForTopic(mac)
 	if normalizedID == "" {
 		normalizedID = mac
@@ -203,23 +319,19 @@ func (p *Publisher) removeDeviceFromDatabase(mac string) error {
 	p.dbMu.Lock()
 	defer p.dbMu.Unlock()
 
-	filtered := make([]dbDevice, 0, len(db.Devices))
-	for _, entry := range db.Devices {
-		if types.NormalizeMACForTopic(entry.ID) == normalizedID {
-			continue
-		}
-		filtered = append(filtered, entry)
-	}
-
-	if len(filtered) == len(db.Devices) {
+	if _, exists := p.dbDevices[normalizedID]; !exists {
 		return nil
 	}
 
-	db.Devices = filtered
-	db.Timestamp = time.Now().Unix()
-	db.Version = p.version
+	delete(p.dbDevices, normalizedID)
+	for i, id := range p.dbOrder {
+		if id == normalizedID {
+			p.dbOrder = append(p.dbOrder[:i], p.dbOrder[i+1:]...)
+			break
+		}
+	}
 
-	return p.saveDeviceDatabase(db)
+	return p.saveDeviceDatabaseLocked()
 }
 
 func (p *Publisher) UpdateDevice(identifier string, data map[string]interface{}) error {
@@ -239,6 +351,7 @@ func (p *Publisher) UpdateDevice(identifier string, data map[string]interface{})
 		p.devices[mac] = device
 	}
 
+	p.configMu.Lock()
 	if p.config.KnownDevices == nil {
 		p.config.KnownDevices = make(map[string]types.KnownDevice)
 	}
@@ -246,7 +359,7 @@ func (p *Publisher) UpdateDevice(identifier string, data map[string]interface{})
 	knownDevice := p.config.KnownDevices[mac]
 
 	if name, ok := data["name"].(string); ok && name != "" {
-		device.Name = name
+		device.SetName(name)
 		knownDevice.Name = name
 	}
 
@@ -266,28 +379,18 @@ func (p *Publisher) UpdateDevice(identifier string, data map[string]interface{})
 	if !containsString(p.config.KnownDevicesOrder, mac) {
 		p.config.KnownDevicesOrder = append(p.config.KnownDevicesOrder, mac)
 	}
+	p.configMu.Unlock()
 
 	return p.saveKnownDeviceToDatabase(device, knownDevice, data)
 }
 
 func (p *Publisher) saveKnownDeviceToDatabase(device *types.Device, knownDevice types.KnownDevice, data map[string]interface{}) error {
-	p.dbMu.Lock()
-	defer p.dbMu.Unlock()
-
-	db, err := p.loadDeviceDatabase()
-	if err != nil {
-		return err
-	}
-
-	// Дедупликация при загрузке - на случай если в базе уже есть дубликаты
-	db.Devices = p.deduplicateDevices(db.Devices)
-
 	normalizedID := types.NormalizeMACForTopic(device.MAC)
 	if normalizedID == "" {
 		normalizedID = device.MAC
 	}
 
-	name := device.Name
+	name := device.GetName()
 	if name == "" {
 		name = normalizedID
 	}
@@ -302,69 +405,73 @@ func (p *Publisher) saveKnownDeviceToDatabase(device *types.Device, knownDevice 
 		real = r
 	}
 
-	updated := false
-	for i, existing := range db.Devices {
-		if types.NormalizeMACForTopic(existing.ID) == normalizedID {
-			// Обновляем только изменяемые поля
-			if db.Devices[i].Name != name {
-				db.Devices[i].Name = name
-				updated = true
-			}
-			
-			if db.Devices[i].Active != device.IsOnline() {
-				db.Devices[i].Active = device.IsOnline()
-				updated = true
-			}
-			
-			if db.Devices[i].Cloud != knownDevice.HOMEdCloud {
-				db.Devices[i].Cloud = knownDevice.HOMEdCloud
-				updated = true
-			}
-			
-			if db.Devices[i].Discovery != knownDevice.HOMEdDiscovery {
-				db.Devices[i].Discovery = knownDevice.HOMEdDiscovery
-				updated = true
-			}
-			
-			if db.Devices[i].Real != real {
-				db.Devices[i].Real = real
-				updated = true
-			}
-			
-			// ✅ НИКОГДА НЕ УДАЛЯЕМ СУЩЕСТВУЮЩИЕ EXPOSES
-			// Добавляем только новые, которых еще нет в списке
-			existingExposes := make(map[string]bool)
-			for _, exp := range existing.Exposes {
-				existingExposes[exp] = true
-			}
-			
-			for _, newExp := range exposes {
-				if !existingExposes[newExp] {
-					db.Devices[i].Exposes = append(db.Devices[i].Exposes, newExp)
-					updated = true
-				}
-			}
-			
-			break
-		}
-	}
+	active := device.IsOnline()
 
-	if !updated {
-		db.Devices = append(db.Devices, dbDevice{
-			Active:    device.IsOnline(),
+	p.dbMu.Lock()
+	defer p.dbMu.Unlock()
+
+	entry, exists := p.dbDevices[normalizedID]
+	if !exists {
+		p.dbDevices[normalizedID] = &dbDevice{
+			Active:    active,
 			Cloud:     knownDevice.HOMEdCloud,
 			Discovery: knownDevice.HOMEdDiscovery,
 			Exposes:   exposes,
 			ID:        normalizedID,
 			Name:      name,
 			Real:      real,
-		})
+		}
+		p.dbOrder = append(p.dbOrder, normalizedID)
+		return p.saveDeviceDatabaseLocked()
 	}
 
-	db.Timestamp = time.Now().Unix()
-	db.Version = p.version
+	// Обновляем только изменяемые поля
+	updated := false
+	if entry.Name != name {
+		entry.Name = name
+		updated = true
+	}
 
-	return p.saveDeviceDatabase(db)
+	if entry.Active != active {
+		entry.Active = active
+		updated = true
+	}
+
+	if entry.Cloud != knownDevice.HOMEdCloud {
+		entry.Cloud = knownDevice.HOMEdCloud
+		updated = true
+	}
+
+	if entry.Discovery != knownDevice.HOMEdDiscovery {
+		entry.Discovery = knownDevice.HOMEdDiscovery
+		updated = true
+	}
+
+	if entry.Real != real {
+		entry.Real = real
+		updated = true
+	}
+
+	// ✅ НИКОГДА НЕ УДАЛЯЕМ СУЩЕСТВУЮЩИЕ EXPOSES
+	// Добавляем только новые, которых еще нет в списке
+	existingExposes := make(map[string]bool, len(entry.Exposes))
+	for _, exp := range entry.Exposes {
+		existingExposes[exp] = true
+	}
+
+	for _, newExp := range exposes {
+		if !existingExposes[newExp] {
+			entry.Exposes = append(entry.Exposes, newExp)
+			existingExposes[newExp] = true
+			updated = true
+		}
+	}
+
+	if !updated {
+		return nil
+	}
+
+	return p.saveDeviceDatabaseLocked()
 }
 
 func parseStringSlice(value interface{}) ([]string, bool) {
@@ -425,13 +532,51 @@ func (p *Publisher) Config() *types.Config {
 	return p.config
 }
 
+// GetBindKey — потокобезопасно получить bindkey устройства.
+func (p *Publisher) GetBindKey(mac string) string {
+	normalizedMAC := types.NormalizeMACForTopic(mac)
+
+	p.configMu.RLock()
+	knownDevice, exists := p.config.KnownDevices[normalizedMAC]
+	p.configMu.RUnlock()
+
+	if !exists {
+		return ""
+	}
+	return knownDevice.BindKey
+}
+
+// KnownDeviceMACs — снимок MAC-адресов известных устройств.
+func (p *Publisher) KnownDeviceMACs() []string {
+	p.configMu.RLock()
+	defer p.configMu.RUnlock()
+
+	result := make([]string, 0, len(p.config.KnownDevices))
+	for mac := range p.config.KnownDevices {
+		result = append(result, mac)
+	}
+	return result
+}
+
 func (p *Publisher) IsPermitJoin() bool {
-	return p.permitJoin
+	return p.permitJoin.Load()
+}
+
+// ResetPresenceState сбрасывает кэш опубликованных online/offline статусов.
+// Вызывается после переподключения к брокеру, чтобы retained-статусы
+// устройств были восстановлены при ближайших пакетах.
+func (p *Publisher) ResetPresenceState() {
+	p.mu.Lock()
+	p.onlinePublished = make(map[string]time.Time)
+	p.offlinePublished = make(map[string]bool)
+	p.mu.Unlock()
 }
 
 func (p *Publisher) SetPermitJoin(enabled bool) error {
-	p.permitJoin = enabled
+	p.permitJoin.Store(enabled)
+	p.configMu.Lock()
 	p.config.OnlyKnownDevices = !enabled
+	p.configMu.Unlock()
 
 	if !enabled {
 		if err := p.loadKnownDevicesFromDatabase(); err != nil {
@@ -455,17 +600,22 @@ func (p *Publisher) RefreshKnownDevicesFromDatabase() error {
 //     потому что их в БД нет, и они должны браться из config.json.
 //   - Устройства, отсутствующие в config.json, добавляются из БД с дефолтами.
 func (p *Publisher) loadKnownDevicesFromDatabase() error {
-	db, err := p.loadDeviceDatabase()
-	if err != nil {
-		return err
+	// Снимок базы из памяти (на диск не ходим).
+	p.dbMu.RLock()
+	entries := make([]dbDevice, 0, len(p.dbOrder))
+	for _, id := range p.dbOrder {
+		if entry, ok := p.dbDevices[id]; ok {
+			entries = append(entries, *entry)
+		}
 	}
+	p.dbMu.RUnlock()
 
-	if len(db.Devices) == 0 {
+	if len(entries) == 0 {
 		return nil
 	}
 
-	// Дедупликация устройств из базы данных перед загрузкой
-	db.Devices = p.deduplicateDevices(db.Devices)
+	p.configMu.Lock()
+	defer p.configMu.Unlock()
 
 	// Инициализируем карту, если её ещё нет
 	if p.config.KnownDevices == nil {
@@ -474,10 +624,10 @@ func (p *Publisher) loadKnownDevicesFromDatabase() error {
 
 	// Порядок: сначала идут устройства из config.json (в их исходном порядке),
 	// затем добавляются устройства из БД, которых нет в config.json.
-	order := make([]string, 0, len(p.config.KnownDevicesOrder)+len(db.Devices))
+	order := make([]string, 0, len(p.config.KnownDevicesOrder)+len(entries))
 	order = append(order, p.config.KnownDevicesOrder...)
 
-	for _, entry := range db.Devices {
+	for _, entry := range entries {
 		id := types.NormalizeMACForTopic(entry.ID)
 		if id == "" {
 			continue
@@ -512,6 +662,7 @@ func (p *Publisher) loadKnownDevicesFromDatabase() error {
 	return nil
 }
 
+// loadDeviceDatabase читает базу с диска. Используется только при старте.
 func (p *Publisher) loadDeviceDatabase() (*deviceDatabase, error) {
 	path := filepath.FromSlash(p.config.DatabasePath)
 	if path == "" {
@@ -538,35 +689,112 @@ func (p *Publisher) loadDeviceDatabase() (*deviceDatabase, error) {
 	return &db, nil
 }
 
-func (p *Publisher) saveDeviceDatabase(db *deviceDatabase) error {
+// initDeviceDatabase загружает базу в память один раз при старте.
+func (p *Publisher) initDeviceDatabase() error {
+	db, err := p.loadDeviceDatabase()
+	if err != nil {
+		return err
+	}
+
+	db.Devices = p.deduplicateDevices(db.Devices)
+
+	p.dbMu.Lock()
+	defer p.dbMu.Unlock()
+
+	p.dbDevices = make(map[string]*dbDevice, len(db.Devices))
+	p.dbOrder = make([]string, 0, len(db.Devices))
+
+	for i := range db.Devices {
+		entry := db.Devices[i]
+		id := types.NormalizeMACForTopic(entry.ID)
+		if id == "" {
+			continue
+		}
+		if _, exists := p.dbDevices[id]; exists {
+			continue
+		}
+		entry.ID = id
+		p.dbDevices[id] = &entry
+		p.dbOrder = append(p.dbOrder, id)
+	}
+
+	return nil
+}
+
+// saveDeviceDatabaseLocked сохраняет кэш базы на диск.
+// Должен вызываться с удерживаемым p.dbMu.
+func (p *Publisher) saveDeviceDatabaseLocked() error {
 	path := filepath.FromSlash(p.config.DatabasePath)
 	if path == "" {
 		return fmt.Errorf("database path is not configured")
 	}
 
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
+	devices := make([]dbDevice, 0, len(p.dbOrder))
+	for _, id := range p.dbOrder {
+		if entry, ok := p.dbDevices[id]; ok {
+			devices = append(devices, *entry)
+		}
 	}
 
-	content, err := json.MarshalIndent(db, "", "  ")
+	db := deviceDatabase{
+		Devices:   devices,
+		Timestamp: time.Now().Unix(),
+		Version:   p.version,
+	}
+
+	content, err := json.Marshal(&db)
 	if err != nil {
 		return err
 	}
 
-	return os.WriteFile(path, content, 0o644)
+	return writeFileAtomic(path, content, 0o644)
+}
+
+// writeFileAtomic пишет файл через временный файл и rename,
+// чтобы не оставить обрезанный JSON при сбое питания.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpName, perm); err != nil {
+		return err
+	}
+
+	if err := os.Rename(tmpName, path); err != nil {
+		// Windows не всегда позволяет rename поверх существующего файла.
+		if removeErr := os.Remove(path); removeErr == nil {
+			if renameErr := os.Rename(tmpName, path); renameErr == nil {
+				return nil
+			}
+		}
+		return err
+	}
+
+	return nil
 }
 
 func (p *Publisher) hasUsefulDeviceData(device *types.Device) bool {
-	parsedValues := device.GetParsedValues()
-	for key, val := range parsedValues {
-		switch key {
-		case "temp", "humidity", "battery", "pressure", "illuminance", "steps":
-			if val.Value != nil {
-				return true
-			}
-		}
-	}
-	return false
+	return device.HasUsefulDeviceData()
 }
 
 // deduplicateDevices — удаление дубликатов устройств по MAC-адресу
@@ -574,13 +802,13 @@ func (p *Publisher) hasUsefulDeviceData(device *types.Device) bool {
 func (p *Publisher) deduplicateDevices(devices []dbDevice) []dbDevice {
 	seen := make(map[string]bool)
 	result := make([]dbDevice, 0, len(devices))
-	
+
 	for _, device := range devices {
 		normalizedID := types.NormalizeMACForTopic(device.ID)
 		if normalizedID == "" {
 			continue
 		}
-		
+
 		if !seen[normalizedID] {
 			seen[normalizedID] = true
 			result = append(result, device)
@@ -590,25 +818,14 @@ func (p *Publisher) deduplicateDevices(devices []dbDevice) []dbDevice {
 				Msg("Removing duplicate device from database")
 		}
 	}
-	
+
 	return result
 }
 
-func (p *Publisher) updateDeviceDatabase(device *types.Device) (bool, error) {
+func (p *Publisher) updateDeviceDatabase(device *types.Device) (newEntry bool, changed bool, err error) {
 	if !p.hasUsefulDeviceData(device) {
-		return false, nil
+		return false, false, nil
 	}
-
-	p.dbMu.Lock()
-	defer p.dbMu.Unlock()
-
-	db, err := p.loadDeviceDatabase()
-	if err != nil {
-		return false, err
-	}
-
-	// Дедупликация при загрузке - на случай если в базе уже есть дубликаты
-	db.Devices = p.deduplicateDevices(db.Devices)
 
 	normalizedID := types.NormalizeMACForTopic(device.MAC)
 	if normalizedID == "" {
@@ -617,54 +834,61 @@ func (p *Publisher) updateDeviceDatabase(device *types.Device) (bool, error) {
 
 	exposes := device.GetHomedExpose().Common.Items
 
+	// Снимок config берём до dbMu, чтобы не нарушать порядок блокировок.
+	p.configMu.RLock()
+	_, isKnown := p.config.KnownDevices[normalizedID]
+	p.configMu.RUnlock()
+	permitJoin := p.IsPermitJoin()
+
+	p.dbMu.Lock()
+
 	// 🔄 Если устройство уже есть в БД — обновляем только exposes (добавляем новые)
-	for i, existing := range db.Devices {
-		if types.NormalizeMACForTopic(existing.ID) == normalizedID {
-			existingExposes := make(map[string]bool)
-			for _, exp := range existing.Exposes {
-				existingExposes[exp] = true
-			}
-
-			updated := false
-			for _, newExp := range exposes {
-				if !existingExposes[newExp] {
-					db.Devices[i].Exposes = append(db.Devices[i].Exposes, newExp)
-					updated = true
-				}
-			}
-
-			if updated {
-				db.Timestamp = time.Now().Unix()
-				db.Version = p.version
-				if err := p.saveDeviceDatabase(db); err != nil {
-					return false, err
-				}
-				p.logger.Debug().
-					Str("mac", normalizedID).
-					Msg("Updated exposes in database")
-			} else {
-				p.logger.Debug().
-					Str("mac", normalizedID).
-					Msg("Device already exists in database, exposes up to date")
-			}
-			return false, nil
+	if entry, exists := p.dbDevices[normalizedID]; exists {
+		existingExposes := make(map[string]bool, len(entry.Exposes))
+		for _, exp := range entry.Exposes {
+			existingExposes[exp] = true
 		}
+
+		updated := false
+		for _, newExp := range exposes {
+			if !existingExposes[newExp] {
+				entry.Exposes = append(entry.Exposes, newExp)
+				existingExposes[newExp] = true
+				updated = true
+			}
+		}
+
+		if updated {
+			err := p.saveDeviceDatabaseLocked()
+			p.dbMu.Unlock()
+			if err != nil {
+				return false, false, err
+			}
+			p.logger.Debug().
+				Str("mac", normalizedID).
+				Msg("Updated exposes in database")
+		} else {
+			p.dbMu.Unlock()
+			p.logger.Debug().
+				Str("mac", normalizedID).
+				Msg("Device already exists in database, exposes up to date")
+		}
+		return false, updated, nil
 	}
 
 	// Устройство не найдено в БД — добавляем, если permitJoin включён
 	// или устройство уже есть в known_devices (известное устройство)
-	_, isKnown := p.config.KnownDevices[normalizedID]
-	if !p.IsPermitJoin() && !isKnown {
-		return false, nil
+	if !permitJoin && !isKnown {
+		p.dbMu.Unlock()
+		return false, false, nil
 	}
 
-	name := device.Name
+	name := device.GetName()
 	if name == "" {
 		name = normalizedID
 	}
 
-	// Добавляем новое устройство в базу
-	db.Devices = append(db.Devices, dbDevice{
+	entry := &dbDevice{
 		Active:    device.IsOnline(),
 		Cloud:     false,
 		Discovery: false,
@@ -672,26 +896,40 @@ func (p *Publisher) updateDeviceDatabase(device *types.Device) (bool, error) {
 		ID:        normalizedID,
 		Name:      name,
 		Real:      false,
-	})
+	}
+	p.dbDevices[normalizedID] = entry
+	p.dbOrder = append(p.dbOrder, normalizedID)
 
+	err = p.saveDeviceDatabaseLocked()
+	if err != nil {
+		// Не оставляем в памяти запись, которую не смогли сохранить:
+		// иначе она разойдётся с KnownDevices и status/ble.
+		delete(p.dbDevices, normalizedID)
+		if n := len(p.dbOrder); n > 0 && p.dbOrder[n-1] == normalizedID {
+			p.dbOrder = p.dbOrder[:n-1]
+		}
+		p.dbMu.Unlock()
+		return false, false, err
+	}
+	p.dbMu.Unlock()
+
+	p.configMu.Lock()
 	if p.config.KnownDevices == nil {
 		p.config.KnownDevices = make(map[string]types.KnownDevice)
 	}
-	p.config.KnownDevices[normalizedID] = types.KnownDevice{
-		Name:           name,
-		HOMEdCloud:     false,
-		HOMEdDiscovery: false,
+	if _, exists := p.config.KnownDevices[normalizedID]; !exists {
+		p.config.KnownDevices[normalizedID] = types.KnownDevice{
+			Name:           name,
+			HOMEdCloud:     false,
+			HOMEdDiscovery: false,
+		}
 	}
-	p.config.KnownDevicesOrder = append(p.config.KnownDevicesOrder, normalizedID)
-
-	db.Timestamp = time.Now().Unix()
-	db.Version = p.version
-
-	if err := p.saveDeviceDatabase(db); err != nil {
-		return false, err
+	if !containsString(p.config.KnownDevicesOrder, normalizedID) {
+		p.config.KnownDevicesOrder = append(p.config.KnownDevicesOrder, normalizedID)
 	}
+	p.configMu.Unlock()
 
-	return true, nil
+	return true, true, nil
 }
 
 // IsDeviceNew — проверка, является ли устройство недавно добавленным
@@ -716,7 +954,9 @@ func (p *Publisher) ShouldProcessAdvertisement(mac string) bool {
 		return false
 	}
 
+	p.configMu.RLock()
 	_, known := p.config.KnownDevices[normalizedMAC]
+	p.configMu.RUnlock()
 	return known
 }
 
@@ -729,23 +969,27 @@ func (p *Publisher) PublishAdvertisement(mac string, adv types.Advertisement, pa
 
 	wasOffline := !device.IsOnline()
 	device.UpdateLastSeen()
-	device.RSSI = adv.RSSI
-	if adv.Name != "" {
-		device.Name = adv.Name
-	}
+	device.SetAdvertisementMeta(adv.Name, adv.RSSI)
 
-	// ✅ Всегда публикуем online статус при получении данных (асинхронно, чтобы не блокировать BLE обработчик)
-	p.logger.Debug().Str("mac", mac).Msg("Publishing online status for active device")
-	go func(macAddr string, lastSeen time.Time) {
-		if err := p.publishDeviceStatus(macAddr, "online", lastSeen); err != nil {
-			p.logger.Error().Err(err).Str("mac", macAddr).Msg("Failed to publish online status")
-		}
-	}(mac, device.GetLastSeen())
+	// Online публикуем при переходе offline→online и затем не чаще heartbeat.
+	// Раньше retained-статус уходил на каждый пакет, создавая постоянный поток MQTT.
+	normalizedMAC := types.NormalizeMACForTopic(mac)
+	now := time.Now()
+	heartbeat := p.onlineHeartbeatFor(normalizedMAC)
 
-	// Сбрасываем флаг отправки оффлайн статуса когда устройство вернулось онлайн
 	p.mu.Lock()
-	delete(p.offlinePublished, types.NormalizeMACForTopic(mac))
+	delete(p.offlinePublished, normalizedMAC)
+	lastOnline := p.onlinePublished[normalizedMAC]
+	publishOnline := wasOffline || now.Sub(lastOnline) >= heartbeat
+	if publishOnline {
+		p.onlinePublished[normalizedMAC] = now
+	}
 	p.mu.Unlock()
+
+	if publishOnline {
+		p.logger.Debug().Str("mac", mac).Msg("Publishing online status for active device")
+		p.publishDeviceStatusAsync(mac, "online", device.GetLastSeen())
+	}
 
 	// Если устройство перешло из оффлайна — логируем это отдельно
 	if wasOffline {
@@ -758,7 +1002,7 @@ func (p *Publisher) PublishAdvertisement(mac string, adv types.Advertisement, pa
 		// Сохраняем battery в device.Battery для GetFDFlat()
 		if key == "battery" {
 			if b, ok := val.Value.(int); ok {
-				device.Battery = &b
+				device.SetBattery(b)
 			}
 		}
 	}
@@ -783,24 +1027,22 @@ func (p *Publisher) PublishAdvertisement(mac string, adv types.Advertisement, pa
 	}
 
 	// ✅ Сначала обновляем exposes в БД, чтобы expose публиковался с полным набором
-	newEntry, err := p.updateDeviceDatabase(device)
+	newEntry, changed, err := p.updateDeviceDatabase(device)
 	if err != nil {
 		p.logger.Error().Err(err).Str("mac", mac).Msg("Failed to update device in database")
 	} else if newEntry {
 		p.PublishBleStatusNow()
-	} else {
+	} else if changed {
 		p.PublishBleStatusIfChanged()
 	}
 
-	// Публикуем в HOMEd стиле (асинхронно, чтобы не блокировать BLE обработчик)
-	go func(macAddr string, advCopy types.Advertisement, parsedCopy map[string]types.ParsedValue, deviceCopy *types.Device) {
-		if err := p.publishHomed(macAddr, advCopy, parsedCopy, deviceCopy); err != nil {
-			p.logger.Error().Err(err).Str("mac", macAddr).Msg("Failed to publish advertisement")
-		}
-	}(mac, adv, parsed, device)
+	// Публикуем в HOMEd стиле через общую очередь, без горутины на каждый пакет.
+	if err := p.publishHomed(mac, parsed, device); err != nil {
+		p.logger.Error().Err(err).Str("mac", mac).Msg("Failed to publish advertisement")
+	}
 
 	// Публикуем expose для HOMEd (после обновления БД, чтобы набор полей был полным)
-	if err := p.publishExpose(mac, device); err != nil {
+	if err := p.publishExpose(mac); err != nil {
 		return err
 	}
 
@@ -808,7 +1050,7 @@ func (p *Publisher) PublishAdvertisement(mac string, adv types.Advertisement, pa
 }
 
 // publishHomed — публикация в стиле HOMEd
-func (p *Publisher) publishHomed(mac string, adv types.Advertisement, parsed map[string]types.ParsedValue, device *types.Device) error {
+func (p *Publisher) publishHomed(mac string, parsed map[string]types.ParsedValue, device *types.Device) error {
 	base := p.config.Publish.BasePrefix
 	topicName := p.config.GetDeviceTopicName(mac)
 
@@ -828,10 +1070,11 @@ func (p *Publisher) publishHomed(mac string, adv types.Advertisement, parsed map
 	if hasUsefulData {
 		// fd/{mac} — текущие значения как плоский JSON
 		fdFlat := device.GetFDFlat()
-		fdBytes, _ := json.Marshal(fdFlat)
-		if err := p.client.PublishJSON(fmt.Sprintf("%s/fd/ble/%s", base, topicName), fdBytes, false); err != nil {
+		fdBytes, err := json.Marshal(fdFlat)
+		if err != nil {
 			return err
 		}
+		p.publishAsync(fmt.Sprintf("%s/fd/ble/%s", base, topicName), fdBytes, false)
 	}
 
 	return nil
@@ -841,34 +1084,28 @@ func (p *Publisher) publishHomed(mac string, adv types.Advertisement, parsed map
 var lastExposeHash sync.Map
 
 // publishExpose — публикация expose для HOMEd (публикуется только при изменении набора полей в БД)
-func (p *Publisher) publishExpose(mac string, device *types.Device) error {
-	// Всегда берем exposes из базы данных, чтобы набор полей был стабильным
-	// и не менялся при получении частичных BLE пакетов
-	db, err := p.loadDeviceDatabase()
-	if err != nil {
-		return err
-	}
-
+func (p *Publisher) publishExpose(mac string) error {
+	// Всегда берем exposes из кэша базы в памяти, чтобы набор полей был
+	// стабильным и не менялся при получении частичных BLE пакетов.
 	normalizedID := types.NormalizeMACForTopic(mac)
 	if normalizedID == "" {
 		normalizedID = mac
 	}
 
-	var dbEntry *dbDevice
-	for _, entry := range db.Devices {
-		if types.NormalizeMACForTopic(entry.ID) == normalizedID {
-			dbEntry = &entry
-			break
-		}
+	p.dbMu.RLock()
+	var exposes []string
+	if entry, ok := p.dbDevices[normalizedID]; ok && len(entry.Exposes) > 0 {
+		exposes = append([]string(nil), entry.Exposes...)
 	}
+	p.dbMu.RUnlock()
 
-	if dbEntry == nil || len(dbEntry.Exposes) == 0 {
+	if len(exposes) == 0 {
 		return nil
 	}
 
 	// Собираем только sensor поля (без "last")
-	sensorItems := make([]string, 0)
-	for _, item := range dbEntry.Exposes {
+	sensorItems := make([]string, 0, len(exposes))
+	for _, item := range exposes {
 		if item != "last" && item != "rssi" {
 			sensorItems = append(sensorItems, item)
 		}
@@ -881,7 +1118,7 @@ func (p *Publisher) publishExpose(mac string, device *types.Device) error {
 
 	// Проверяем, изменился ли набор exposes с прошлого раза
 	currentHash := fmt.Sprintf("%v", sensorItems)
-	lastHashObj, _ := lastExposeHash.LoadOrStore(mac, "")
+	lastHashObj, _ := lastExposeHash.LoadOrStore(normalizedID, "")
 	lastHash, _ := lastHashObj.(string)
 
 	if currentHash == lastHash {
@@ -889,10 +1126,10 @@ func (p *Publisher) publishExpose(mac string, device *types.Device) error {
 	}
 
 	// Строим expose из данных базы
-	items := make([]string, 0, len(dbEntry.Exposes))
-	options := make(map[string]types.ExposeOption, len(dbEntry.Exposes))
+	items := make([]string, 0, len(exposes))
+	options := make(map[string]types.ExposeOption, len(exposes))
 
-	for _, item := range dbEntry.Exposes {
+	for _, item := range exposes {
 		if item == "last" {
 			continue
 		}
@@ -914,8 +1151,8 @@ func (p *Publisher) publishExpose(mac string, device *types.Device) error {
 			unit = "lx"
 		case "rssi":
 			unit = "dBm"
-  case "steps":
-   unit = "steps"
+		case "steps":
+			unit = "steps"
 		}
 
 		options[item] = types.ExposeOption{
@@ -941,44 +1178,37 @@ func (p *Publisher) publishExpose(mac string, device *types.Device) error {
 	}
 
 	topic := fmt.Sprintf("%s/expose/ble/%s", base, topicName)
-	err = p.client.PublishJSON(topic, exposeBytes, true)
+	p.enqueue(publishJob{
+		topic:   topic,
+		payload: exposeBytes,
+		retain:  true,
+		onSuccess: func() {
+			lastExposeHash.Store(normalizedID, currentHash)
+			p.logger.Debug().Str("mac", mac).Strs("items", sensorItems).Msg("Expose published from database")
+		},
+	})
 
-	if err == nil {
-		lastExposeHash.Store(mac, currentHash)
-		p.logger.Debug().Str("mac", mac).Strs("items", sensorItems).Msg("Expose published from database")
-	}
-
-	return err
+	return nil
 }
 
 // PublishStartupExpose — публикация expose на старте из базы данных
 func (p *Publisher) PublishStartupExpose(mac string) error {
-	db, err := p.loadDeviceDatabase()
-	if err != nil {
-		return err
-	}
-
 	normalizedID := types.NormalizeMACForTopic(mac)
 	if normalizedID == "" {
 		normalizedID = mac
 	}
 
-	// Ищем устройство в базе данных
-	var dbEntry *dbDevice
-	for _, entry := range db.Devices {
-		if types.NormalizeMACForTopic(entry.ID) == normalizedID {
-			dbEntry = &entry
-			break
-		}
+	// Берём устройство из кэша базы в памяти.
+	p.dbMu.RLock()
+	var exposes []string
+	if entry, ok := p.dbDevices[normalizedID]; ok && len(entry.Exposes) > 0 {
+		exposes = append([]string(nil), entry.Exposes...)
 	}
+	p.dbMu.RUnlock()
 
-	if dbEntry == nil {
-		return nil // Устройства нет в БД, expose будет опубликован при первом обнаружении
-	}
-
-	exposes := dbEntry.Exposes
 	if len(exposes) == 0 {
-		return nil // Нет exposes для публикации
+		// Устройства нет в БД или нет exposes — опубликуем при первом обнаружении.
+		return nil
 	}
 
 	// Строим expose из данных базы
@@ -1009,8 +1239,8 @@ func (p *Publisher) PublishStartupExpose(mac string) error {
 			unit = "lx"
 		case "rssi":
 			unit = "dBm"
-  case "steps":
-   unit = "steps"
+		case "steps":
+			unit = "steps"
 		}
 
 		options[item] = types.ExposeOption{
@@ -1049,13 +1279,21 @@ func (p *Publisher) PublishStartupExpose(mac string) error {
 			sensorItems = append(sensorItems, item)
 		}
 	}
-	lastExposeHash.Store(mac, fmt.Sprintf("%v", sensorItems))
+	lastExposeHash.Store(normalizedID, fmt.Sprintf("%v", sensorItems))
 
 	return nil
 }
 
 // publishDeviceOffline — публикация offline статуса устройства
 func (p *Publisher) publishDeviceOffline(mac string, device *types.Device) error {
+	p.statusPublishMu.Lock()
+	defer p.statusPublishMu.Unlock()
+
+	// Пока мы ждали очередь, устройство могло появиться и выйти online.
+	if current, exists := p.GetDevice(mac); exists && current.IsOnline() {
+		return nil
+	}
+
 	base := p.config.MQTTPrefix
 	topicName := p.config.GetDeviceTopicName(mac)
 
@@ -1073,21 +1311,42 @@ func (p *Publisher) publishDeviceOffline(mac string, device *types.Device) error
 // publishBleStatus — публикация статуса всех устройств в топик status/ble
 // Устройства сортируются в порядке, определённом в config.json (KnownDevicesOrder).
 // Если force=true, публикация выполняется независимо от хэша.
-// Возвращает true если был опубликован новый статус, false если ничего не изменилось.
+// Возвращает true если статус поставлен в очередь публикации.
 func (p *Publisher) publishBleStatus(force bool) (bool, error) {
+	p.statusMu.Lock()
+	defer p.statusMu.Unlock()
+
 	base := p.config.MQTTPrefix
 	topic := fmt.Sprintf("%s/status/ble", base)
 
 	var status types.BleStatus
 	status.Devices = make([]types.BleStatusDevice, 0)
 	status.Names = false
-	status.PermitJoin = p.permitJoin
+	status.PermitJoin = p.permitJoin.Load()
 	status.Version = p.version
 	status.Timestamp = time.Now().Unix()
 
+	// Снимок конфига и кэша базы без удержания нескольких блокировок сразу.
+	p.configMu.RLock()
+	order := append([]string(nil), p.config.KnownDevicesOrder...)
+	knownDevices := make(map[string]types.KnownDevice, len(p.config.KnownDevices))
+	for mac, knownDevice := range p.config.KnownDevices {
+		knownDevices[mac] = knownDevice
+	}
+	p.configMu.RUnlock()
+
+	p.dbMu.RLock()
+	exposesByID := make(map[string][]string, len(p.dbDevices))
+	for id, entry := range p.dbDevices {
+		exposes := make([]string, len(entry.Exposes))
+		copy(exposes, entry.Exposes)
+		exposesByID[id] = exposes
+	}
+	p.dbMu.RUnlock()
+
 	// Используем KnownDevicesOrder для сохранения порядка из config.json
-	for _, mac := range p.config.KnownDevicesOrder {
-		knownDevice, exists := p.config.KnownDevices[mac]
+	for _, mac := range order {
+		knownDevice, exists := knownDevices[mac]
 		if !exists {
 			continue // На случай если порядок рассинхронизирован с картой
 		}
@@ -1101,17 +1360,11 @@ func (p *Publisher) publishBleStatus(force bool) (bool, error) {
 			Real:      true,
 		}
 
-		// Всегда берем exposes из базы данных, чтобы набор полей был стабильным
+		// Всегда берем exposes из кэша базы, чтобы набор полей был стабильным
 		// и не менялся при получении частичных BLE пакетов
-		db, err := p.loadDeviceDatabase()
-		if err == nil {
-			for _, dbDevice := range db.Devices {
-				if types.NormalizeMACForTopic(dbDevice.ID) == mac {
-					statusDevice.Exposes = dbDevice.Exposes
-					statusDevice.Last = 0
-					break
-				}
-			}
+		if exposes, ok := exposesByID[types.NormalizeMACForTopic(mac)]; ok {
+			statusDevice.Exposes = exposes
+			statusDevice.Last = 0
 		}
 
 		status.Devices = append(status.Devices, statusDevice)
@@ -1146,15 +1399,23 @@ func (p *Publisher) publishBleStatus(force bool) (bool, error) {
 		return false, err
 	}
 
-	if err := p.client.PublishJSON(topic, statusBytes, true); err != nil {
-		return false, err
+	if !p.enqueue(publishJob{
+		topic:   topic,
+		payload: statusBytes,
+		retain:  true,
+		onSuccess: func() {
+			p.statusMu.Lock()
+			p.lastBleStatusHash = currentHash
+			p.statusMu.Unlock()
+			p.logger.Info().
+				Int("device_count", len(status.Devices)).
+				Str("topic", topic).
+				Msg("BLE status published")
+		},
+	}) {
+		// Очередь переполнена — хэш не обновляем, повторим на следующем тике.
+		return false, nil
 	}
-
-	p.lastBleStatusHash = currentHash
-	p.logger.Info().
-		Int("device_count", len(status.Devices)).
-		Str("topic", topic).
-		Msg("BLE status published")
 
 	return true, nil
 }
@@ -1219,6 +1480,11 @@ func (p *Publisher) PublishEvent(eventType string, payload interface{}) error {
 
 // publishDeviceStatus — публикация статуса устройства (online/offline)
 func (p *Publisher) publishDeviceStatus(mac string, status string, lastSeen time.Time) error {
+	// Online-статусы публикуются через очередь. Общий мьютекс гарантирует,
+	// что offline не будет перезаписан устаревшим online и наоборот.
+	p.statusPublishMu.Lock()
+	defer p.statusPublishMu.Unlock()
+
 	topicName := p.config.GetDeviceTopicName(mac)
 	topic := fmt.Sprintf("%s/device/ble/%s", p.config.MQTTPrefix, topicName)
 
@@ -1231,6 +1497,30 @@ func (p *Publisher) publishDeviceStatus(mac string, status string, lastSeen time
 	return p.client.PublishJSON(topic, payloadBytes, true)
 }
 
+// publishDeviceStatusAsync — постановка online-статуса в очередь публикации.
+func (p *Publisher) publishDeviceStatusAsync(mac string, status string, lastSeen time.Time) {
+	topicName := p.config.GetDeviceTopicName(mac)
+	topic := fmt.Sprintf("%s/device/ble/%s", p.config.MQTTPrefix, topicName)
+
+	payload := map[string]interface{}{
+		"lastSeen": lastSeen.Unix(),
+		"status":   status,
+	}
+
+	payloadBytes, err := json.Marshal(payload)
+	if err != nil {
+		p.logger.Error().Err(err).Str("mac", mac).Msg("Failed to marshal device status")
+		return
+	}
+
+	p.enqueue(publishJob{
+		topic:            topic,
+		payload:          payloadBytes,
+		retain:           true,
+		skipIfOfflineMAC: mac,
+	})
+}
+
 // CheckOfflineDevices — проверка устройств на offline по presence_timeout
 func (p *Publisher) CheckOfflineDevices() {
 	// Получаем копию устройств под RLock
@@ -1241,6 +1531,15 @@ func (p *Publisher) CheckOfflineDevices() {
 	}
 	p.mu.RUnlock()
 
+	p.configMu.RLock()
+	presenceTimeout := p.config.PresenceTimeout
+	onlyKnown := p.config.OnlyKnownDevices
+	knownMACs := make([]string, 0, len(p.config.KnownDevices))
+	for mac := range p.config.KnownDevices {
+		knownMACs = append(knownMACs, mac)
+	}
+	p.configMu.RUnlock()
+
 	now := time.Now()
 
 	for mac, device := range devicesCopy {
@@ -1249,33 +1548,38 @@ func (p *Publisher) CheckOfflineDevices() {
 		lastSeen := device.GetLastSeen()
 
 		if !isOnline {
-	// Устройство уже помечено offline. Но возможно, публикация offline
-	// ранее упала (MQTT не был подключён, таймаут publish и т.п.).
-	// Пробуем ещё раз, если флаг offlinePublished не установлен —
-	// это значит, что успешной публикации ещё не было.
-	p.mu.RLock()
-	alreadySent := p.offlinePublished[mac]
-	p.mu.RUnlock()
+			// Устройство уже помечено offline. Но возможно, публикация offline
+			// ранее упала (MQTT не был подключён, таймаут publish и т.п.).
+			// Пробуем ещё раз, если флаг offlinePublished не установлен —
+			// это значит, что успешной публикации ещё не было.
+			p.mu.RLock()
+			alreadySent := p.offlinePublished[mac]
+			p.mu.RUnlock()
 
-	if alreadySent {
-		continue
-	}
+			if alreadySent {
+				continue
+			}
 
-	if err := p.publishDeviceStatus(mac, "offline", lastSeen); err != nil {
-		p.logger.Error().Err(err).Str("mac", mac).
-			Msg("Failed to republish offline status")
-	} else {
-		p.mu.Lock()
-		p.offlinePublished[mac] = true
-		p.mu.Unlock()
-		p.logger.Info().Str("mac", mac).
-			Msg("Offline status republished successfully")
-	}
-	continue
-}
+			if err := p.publishDeviceStatus(mac, "offline", lastSeen); err != nil {
+				p.logger.Error().Err(err).Str("mac", mac).
+					Msg("Failed to republish offline status")
+			} else {
+				p.mu.Lock()
+				p.offlinePublished[mac] = true
+				p.mu.Unlock()
+				p.logger.Info().Str("mac", mac).
+					Msg("Offline status republished successfully")
+			}
+			continue
+		}
 
 		// Определяем timeout для устройства
-		timeout := p.config.GetPresenceTimeout(mac)
+		timeout := presenceTimeout
+		p.configMu.RLock()
+		if knownDevice, ok := p.config.KnownDevices[mac]; ok && knownDevice.PresenceTimeout > 0 {
+			timeout = knownDevice.PresenceTimeout
+		}
+		p.configMu.RUnlock()
 
 		if timeout <= 0 {
 			continue // timeout не задан, пропускаем
@@ -1311,9 +1615,11 @@ func (p *Publisher) CheckOfflineDevices() {
 	}
 
 	// Если only_known_devices=true, публикуем offline для всех известных устройств
-	if p.config.OnlyKnownDevices {
-		for mac := range p.config.KnownDevices {
+	if onlyKnown {
+		for _, mac := range knownMACs {
+			p.mu.RLock()
 			_, exists := p.devices[mac]
+			p.mu.RUnlock()
 			if !exists {
 				// ✅ Отправляем статус OFFLINE ТОЛЬКО ОДИН РАЗ для известных устройств
 				p.mu.Lock()

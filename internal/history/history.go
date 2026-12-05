@@ -8,10 +8,17 @@ import (
 	"github.com/rs/zerolog"
 )
 
-// HistoryPoint — точка данных для истории
+// minSampleInterval — минимальный интервал между сохраняемыми точками.
+// BLE-пакеты приходят значительно чаще, чем нужна точность истории,
+// поэтому лишние значения отбрасываются ещё до записи в кольцо.
+const minSampleInterval = 10 * time.Second
+
+// HistoryPoint — точка данных для истории.
+// Timestamp хранится в Unix-секундах: этого достаточно для 10-секундной
+// дискретизации и вдвое сокращает память по сравнению с time.Time.
 type HistoryPoint struct {
 	Value     float64
-	Timestamp time.Time
+	Timestamp int64
 }
 
 // HistoryRing — кольцевой буфер для хранения истории с индексацией
@@ -22,6 +29,7 @@ type HistoryRing struct {
 	Full        bool
 	mu          sync.RWMutex
 	lastCleanup time.Time
+	lastAdded   time.Time
 	validCount  int // количество валидных точек
 }
 
@@ -62,17 +70,26 @@ func NewHistoryRing(size int) *HistoryRing {
 
 // Add — добавление точки в буфер
 func (r *HistoryRing) Add(value float64) {
+	now := time.Now()
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	// Прореживаем слишком частые обновления: 8640 слотов по 10 секунд
+	// покрывают ровно сутки, а память расходуется предсказуемо.
+	if !r.lastAdded.IsZero() && now.Sub(r.lastAdded) < minSampleInterval {
+		return
+	}
+	r.lastAdded = now
+
 	// Если точка в этом слоте была валидная, уменьшаем счетчик
-	if !r.Points[r.Index].Timestamp.IsZero() {
+	if r.Points[r.Index].Timestamp != 0 {
 		r.validCount--
 	}
 
 	r.Points[r.Index] = HistoryPoint{
 		Value:     value,
-		Timestamp: time.Now(),
+		Timestamp: now.Unix(),
 	}
 
 	r.Index = (r.Index + 1) % r.Size
@@ -91,9 +108,9 @@ func (r *HistoryRing) Add(value float64) {
 
 // cleanupOldPoints — очистка старых точек (старше 24 часов)
 func (r *HistoryRing) cleanupOldPoints() {
-	cutoff := time.Now().Add(-24 * time.Hour)
+	cutoff := time.Now().Add(-24 * time.Hour).Unix()
 	for i := 0; i < r.Size; i++ {
-		if !r.Points[i].Timestamp.IsZero() && r.Points[i].Timestamp.Before(cutoff) {
+		if r.Points[i].Timestamp != 0 && r.Points[i].Timestamp < cutoff {
 			r.Points[i] = HistoryPoint{}
 			r.validCount--
 		}
@@ -110,19 +127,21 @@ func (r *HistoryRing) GetAverage(duration time.Duration) (float64, bool) {
 		return 0, false
 	}
 
-	cutoff := time.Now().Add(-duration)
+	cutoff := time.Now().Add(-duration).Unix()
 	var sum float64
 	var count int
 
-	// Оптимизация: итерируем только по валидным точкам
-	limit := r.Size
-	if !r.Full {
-		limit = r.Index
-	}
+	// Валидные точки всегда образуют непрерывный диапазон перед Index,
+	// поэтому идём назад ровно на validCount, а не по всему буферу.
+	idx := r.Index
+	for n := 0; n < r.validCount; n++ {
+		idx--
+		if idx < 0 {
+			idx = r.Size - 1
+		}
 
-	for i := 0; i < limit; i++ {
-		point := r.Points[i]
-		if !point.Timestamp.IsZero() && point.Timestamp.After(cutoff) {
+		point := r.Points[idx]
+		if point.Timestamp != 0 && point.Timestamp > cutoff {
 			sum += point.Value
 			count++
 		}
@@ -137,11 +156,13 @@ func (r *HistoryRing) GetAverage(duration time.Duration) (float64, bool) {
 
 // Cleanup — удаление старых точек
 func (r *HistoryRing) Cleanup(cutoff time.Time) {
+	cutoffUnix := cutoff.Unix()
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	for i := 0; i < r.Size; i++ {
-		if !r.Points[i].Timestamp.IsZero() && r.Points[i].Timestamp.Before(cutoff) {
+		if r.Points[i].Timestamp != 0 && r.Points[i].Timestamp < cutoffUnix {
 			r.Points[i] = HistoryPoint{}
 			r.validCount--
 		}

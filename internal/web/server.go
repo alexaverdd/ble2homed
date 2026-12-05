@@ -107,13 +107,14 @@ func (s *Server) handleDevices(w http.ResponseWriter, r *http.Request) {
 
 	var deviceList []DeviceInfo
 	for _, device := range devices {
+		snapshot := device.Snapshot()
 		info := DeviceInfo{
-			MAC:      device.MAC,
-			Name:     device.Name,
-			RSSI:     device.RSSI,
-			LastSeen: device.LastSeen,
-			Online:   device.Online,
-			Battery:  device.Battery,
+			MAC:      snapshot.MAC,
+			Name:     snapshot.Name,
+			RSSI:     snapshot.RSSI,
+			LastSeen: snapshot.LastSeen,
+			Online:   snapshot.Online,
+			Battery:  snapshot.Battery,
 		}
 
 		// Преобразуем parsed values
@@ -152,13 +153,14 @@ func (s *Server) handleDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	snapshot := device.Snapshot()
 	info := map[string]interface{}{
-		"mac":           device.MAC,
-		"name":          device.Name,
-		"rssi":          device.RSSI,
-		"last_seen":     device.LastSeen,
-		"online":        device.Online,
-		"battery":       device.Battery,
+		"mac":           snapshot.MAC,
+		"name":          snapshot.Name,
+		"rssi":          snapshot.RSSI,
+		"last_seen":     snapshot.LastSeen,
+		"online":        snapshot.Online,
+		"battery":       snapshot.Battery,
 		"fd_flat":       device.GetFDFlat(),
 		"expose_list":   device.GetExposeList(),
 		"parsed_values": device.GetParsedValues(),

@@ -118,6 +118,9 @@ func LoadConfig(path string) (*types.Config, error) {
 	if config.ScanTimeout > 0 {
 		config.BLE.RestartPause = config.ScanTimeout
 	}
+	if config.MinRSSI != 0 && config.BLE.MinRSSI == 0 {
+		config.BLE.MinRSSI = config.MinRSSI
+	}
 
 	// Устанавливаем значения по умолчанию для BLE, если не заданы
 	// 0 = непрерывное сканирование без пауз

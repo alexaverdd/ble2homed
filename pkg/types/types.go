@@ -8,50 +8,50 @@ import (
 
 // Config — основная конфигурация приложения
 type Config struct {
-	OnlyKnownDevices   bool                    `yaml:"only_known_devices" json:"only_known_devices"`
-	ScanTimeout        int                     `yaml:"scanTimeout" json:"scanTimeout"`
-	ScanInterval       int                     `yaml:"scanInterval" json:"scanInterval"`
-	Retain             bool                    `yaml:"retain" json:"retain"`
-	KnownDevices       map[string]KnownDevice  `yaml:"known_devices" json:"known_devices"`
-	KnownDevicesOrder  []string                `yaml:"-" json:"-"`
-	MinRSSI            int                     `yaml:"min_rssi" json:"min_rssi"`
-	BLETimeout         int                     `yaml:"ble_timeout" json:"ble_timeout"`
-	PresenceTimeout    int                     `yaml:"presence_timeout" json:"presence_timeout"`
-	MaxConnections     int                     `yaml:"max_connections" json:"max_connections"`
-	ConnectionTimeout  int                     `yaml:"connection_timeout" json:"connection_timeout"`
-	HistoryPath        string                  `yaml:"history_path" json:"history_path"`
-	DatabasePath       string                  `yaml:"database_path" json:"database_path"`
-	AdvertisedServices map[string]ServiceInfo  `yaml:"advertised_services" json:"advertised_services"`
-	HTTPPort           int                     `yaml:"http_port" json:"http_port"`
-	HTTPProxy          bool                    `yaml:"http_proxy" json:"http_proxy"`
-	HTTPWhitelist      []string                `yaml:"http_whitelist" json:"http_whitelist"`
-	MQTTHost           string                  `yaml:"mqtt_host" json:"mqtt_host"`
-	MQTT               MQTTConfig              `yaml:"mqtt" json:"mqtt"`
-	MQTTOptions        map[string]interface{}  `yaml:"mqtt_options" json:"mqtt_options"`
-	MQTTPrefix         string                  `yaml:"mqtt_prefix" json:"mqtt_prefix"`
-	MQTTAdvertise      bool                    `yaml:"mqtt_advertise" json:"mqtt_advertise"`
-	MQTTAdvertiseManufacturerData bool         `yaml:"mqtt_advertise_manufacturer_data" json:"mqtt_advertise_manufacturer_data"`
-	MQTTAdvertiseServiceData bool             `yaml:"mqtt_advertise_service_data" json:"mqtt_advertise_service_data"`
-	MQTTFormatJSON     bool                    `yaml:"mqtt_format_json" json:"mqtt_format_json"`
-	MQTTFormatDecodedKeyTopic bool            `yaml:"mqtt_format_decoded_key_topic" json:"mqtt_format_decoded_key_topic"`
-	HOMEd              bool                    `yaml:"homed" json:"homed"`
-	BLE                BLEConfig               `yaml:"ble" json:"ble"`
-	Publish            PublishConfig           `yaml:"publish" json:"publish"`
-	History            HistoryConfig           `yaml:"history" json:"history"`
-	Web                WebConfig               `yaml:"web" json:"web"`
-	Log                LogConfig               `yaml:"log" json:"log"`
+	OnlyKnownDevices              bool                   `yaml:"only_known_devices" json:"only_known_devices"`
+	ScanTimeout                   int                    `yaml:"scanTimeout" json:"scanTimeout"`
+	ScanInterval                  int                    `yaml:"scanInterval" json:"scanInterval"`
+	Retain                        bool                   `yaml:"retain" json:"retain"`
+	KnownDevices                  map[string]KnownDevice `yaml:"known_devices" json:"known_devices"`
+	KnownDevicesOrder             []string               `yaml:"-" json:"-"`
+	MinRSSI                       int                    `yaml:"min_rssi" json:"min_rssi"`
+	BLETimeout                    int                    `yaml:"ble_timeout" json:"ble_timeout"`
+	PresenceTimeout               int                    `yaml:"presence_timeout" json:"presence_timeout"`
+	MaxConnections                int                    `yaml:"max_connections" json:"max_connections"`
+	ConnectionTimeout             int                    `yaml:"connection_timeout" json:"connection_timeout"`
+	HistoryPath                   string                 `yaml:"history_path" json:"history_path"`
+	DatabasePath                  string                 `yaml:"database_path" json:"database_path"`
+	AdvertisedServices            map[string]ServiceInfo `yaml:"advertised_services" json:"advertised_services"`
+	HTTPPort                      int                    `yaml:"http_port" json:"http_port"`
+	HTTPProxy                     bool                   `yaml:"http_proxy" json:"http_proxy"`
+	HTTPWhitelist                 []string               `yaml:"http_whitelist" json:"http_whitelist"`
+	MQTTHost                      string                 `yaml:"mqtt_host" json:"mqtt_host"`
+	MQTT                          MQTTConfig             `yaml:"mqtt" json:"mqtt"`
+	MQTTOptions                   map[string]interface{} `yaml:"mqtt_options" json:"mqtt_options"`
+	MQTTPrefix                    string                 `yaml:"mqtt_prefix" json:"mqtt_prefix"`
+	MQTTAdvertise                 bool                   `yaml:"mqtt_advertise" json:"mqtt_advertise"`
+	MQTTAdvertiseManufacturerData bool                   `yaml:"mqtt_advertise_manufacturer_data" json:"mqtt_advertise_manufacturer_data"`
+	MQTTAdvertiseServiceData      bool                   `yaml:"mqtt_advertise_service_data" json:"mqtt_advertise_service_data"`
+	MQTTFormatJSON                bool                   `yaml:"mqtt_format_json" json:"mqtt_format_json"`
+	MQTTFormatDecodedKeyTopic     bool                   `yaml:"mqtt_format_decoded_key_topic" json:"mqtt_format_decoded_key_topic"`
+	HOMEd                         bool                   `yaml:"homed" json:"homed"`
+	BLE                           BLEConfig              `yaml:"ble" json:"ble"`
+	Publish                       PublishConfig          `yaml:"publish" json:"publish"`
+	History                       HistoryConfig          `yaml:"history" json:"history"`
+	Web                           WebConfig              `yaml:"web" json:"web"`
+	Log                           LogConfig              `yaml:"log" json:"log"`
 }
 
 // KnownDevice — информация об известном устройстве
 type KnownDevice struct {
-	Name             string                 `yaml:"name" json:"name"`
-	HOMEdCloud       bool                   `yaml:"homed_cloud" json:"homed_cloud"`
-	HOMEdDiscovery   bool                   `yaml:"homed_discovery" json:"homed_discovery"`
-	MinRSSI          int                    `yaml:"min_rssi" json:"min_rssi"`
-	CacheState       bool                   `yaml:"cache_state" json:"cache_state"`
-	BindKey          string                 `yaml:"bind_key" json:"bind_key"`
-	PresenceTimeout  int                    `yaml:"presence_timeout" json:"presence_timeout"`
-	Model            string                 `yaml:"model" json:"model"`
+	Name            string `yaml:"name" json:"name"`
+	HOMEdCloud      bool   `yaml:"homed_cloud" json:"homed_cloud"`
+	HOMEdDiscovery  bool   `yaml:"homed_discovery" json:"homed_discovery"`
+	MinRSSI         int    `yaml:"min_rssi" json:"min_rssi"`
+	CacheState      bool   `yaml:"cache_state" json:"cache_state"`
+	BindKey         string `yaml:"bind_key" json:"bind_key"`
+	PresenceTimeout int    `yaml:"presence_timeout" json:"presence_timeout"`
+	Model           string `yaml:"model" json:"model"`
 }
 
 // ServiceInfo — информация о сервисе
@@ -72,16 +72,17 @@ type MQTTConfig struct {
 type BLEConfig struct {
 	Adapter      string   `yaml:"adapter" json:"adapter"`
 	ScanTimeout  string   `yaml:"scan_timeout" json:"scan_timeout"`
-	ScanInterval int      `yaml:"scan_interval" json:"scan_interval"`   // длительность одного сканирования (секунды)
-	RestartPause int      `yaml:"restart_pause" json:"restart_pause"`   // пауза между циклами сканирования (секунды)
+	ScanInterval int      `yaml:"scan_interval" json:"scan_interval"` // длительность одного сканирования (секунды)
+	RestartPause int      `yaml:"restart_pause" json:"restart_pause"` // пауза между циклами сканирования (секунды)
 	FilterMACs   []string `yaml:"filter_macs" json:"filter_macs"`
-	Connect      bool     `yaml:"connect" json:"connect"` // Подключаться для GATT операций
+	Connect      bool     `yaml:"connect" json:"connect"`   // Подключаться для GATT операций
+	MinRSSI      int      `yaml:"min_rssi" json:"min_rssi"` // порог RSSI (0 = -90 по умолчанию)
 
 	// Оптимизации производительности
-	DisableEddystone        bool `yaml:"disable_eddystone" json:"disable_eddystone"`
-	DisableIBeacon          bool `yaml:"disable_ibeacon" json:"disable_ibeacon"`
-	DisableJSONParsing      bool `yaml:"disable_json_parsing" json:"disable_json_parsing"`
-	DisableManufacturerRaw  bool `yaml:"disable_manufacturer_raw" json:"disable_manufacturer_raw"`
+	DisableEddystone       bool `yaml:"disable_eddystone" json:"disable_eddystone"`
+	DisableIBeacon         bool `yaml:"disable_ibeacon" json:"disable_ibeacon"`
+	DisableJSONParsing     bool `yaml:"disable_json_parsing" json:"disable_json_parsing"`
+	DisableManufacturerRaw bool `yaml:"disable_manufacturer_raw" json:"disable_manufacturer_raw"`
 }
 
 // PublishConfig — настройки публикации
@@ -104,12 +105,12 @@ type WebConfig struct {
 
 // LogConfig — настройки логирования
 type LogConfig struct {
-	Level      string `yaml:"level" json:"level"`           // debug, info, warn, error
-	FilePath   string `yaml:"file_path" json:"file_path"`   // путь к файлу логов (пусто = только консоль)
-	MaxSize    int    `yaml:"max_size" json:"max_size"`     // максимальный размер файла в МБ
+	Level      string `yaml:"level" json:"level"`             // debug, info, warn, error
+	FilePath   string `yaml:"file_path" json:"file_path"`     // путь к файлу логов (пусто = только консоль)
+	MaxSize    int    `yaml:"max_size" json:"max_size"`       // максимальный размер файла в МБ
 	MaxBackups int    `yaml:"max_backups" json:"max_backups"` // количество бэкапов
-	MaxAge     int    `yaml:"max_age" json:"max_age"`       // максимальный возраст файла в днях
-	Compress   bool   `yaml:"compress" json:"compress"`     // сжимать старые логи
+	MaxAge     int    `yaml:"max_age" json:"max_age"`         // максимальный возраст файла в днях
+	Compress   bool   `yaml:"compress" json:"compress"`       // сжимать старые логи
 }
 
 // Device — информация об устройстве
@@ -184,15 +185,15 @@ type HomedExpose struct {
 
 // BleStatusDevice — информация об устройстве для топика status/ble
 type BleStatusDevice struct {
-	Active      bool              `json:"active"`
-	Cloud       bool              `json:"cloud"`
-	Discovery   bool              `json:"discovery"`
-	Exposes     []string          `json:"exposes"`
-	ID          string            `json:"id"`
-	Name        string            `json:"name"`
-	Options     map[string]ExposeOption `json:"options,omitempty"`
-	Real        bool              `json:"real"`
-	Last        int64             `json:"last"`
+	Active    bool                    `json:"active"`
+	Cloud     bool                    `json:"cloud"`
+	Discovery bool                    `json:"discovery"`
+	Exposes   []string                `json:"exposes"`
+	ID        string                  `json:"id"`
+	Name      string                  `json:"name"`
+	Options   map[string]ExposeOption `json:"options,omitempty"`
+	Real      bool                    `json:"real"`
+	Last      int64                   `json:"last"`
 }
 
 // BleStatus — информация обо всех устройствах для топика status/ble
@@ -205,15 +206,15 @@ type BleStatus struct {
 }
 
 type ExposeCommon struct {
-	Items   []string               `json:"items"`
+	Items   []string                `json:"items"`
 	Options map[string]ExposeOption `json:"options"`
 }
 
 type ExposeOption struct {
-	Class  string `json:"class,omitempty"`
-	State  string `json:"state"`
-	Type   string `json:"type"`
-	Unit   string `json:"unit,omitempty"`
+	Class string `json:"class,omitempty"`
+	State string `json:"state"`
+	Type  string `json:"type"`
+	Unit  string `json:"unit,omitempty"`
 }
 
 // NewDevice — создание нового устройства
@@ -232,6 +233,66 @@ func (d *Device) UpdateLastSeen() {
 	defer d.Mu.Unlock()
 	d.LastSeen = time.Now()
 	d.Online = true
+}
+
+// SetName — потокобезопасно установить имя устройства
+func (d *Device) SetName(name string) {
+	d.Mu.Lock()
+	defer d.Mu.Unlock()
+	d.Name = name
+}
+
+// GetName — потокобезопасно получить имя устройства
+func (d *Device) GetName() string {
+	d.Mu.RLock()
+	defer d.Mu.RUnlock()
+	return d.Name
+}
+
+// SetAdvertisementMeta — потокобезопасно обновить RSSI и имя из advertising
+func (d *Device) SetAdvertisementMeta(name string, rssi int) {
+	d.Mu.Lock()
+	defer d.Mu.Unlock()
+	d.RSSI = rssi
+	if name != "" {
+		d.Name = name
+	}
+}
+
+// SetBattery — потокобезопасно установить уровень батареи
+func (d *Device) SetBattery(battery int) {
+	d.Mu.Lock()
+	defer d.Mu.Unlock()
+	d.Battery = &battery
+}
+
+// DeviceSnapshot — согласованная копия полей устройства
+type DeviceSnapshot struct {
+	MAC      string
+	Name     string
+	RSSI     int
+	LastSeen time.Time
+	Online   bool
+	Battery  *int
+}
+
+// Snapshot — получить согласованную копию полей устройства
+func (d *Device) Snapshot() DeviceSnapshot {
+	d.Mu.RLock()
+	defer d.Mu.RUnlock()
+
+	snapshot := DeviceSnapshot{
+		MAC:      d.MAC,
+		Name:     d.Name,
+		RSSI:     d.RSSI,
+		LastSeen: d.LastSeen,
+		Online:   d.Online,
+	}
+	if d.Battery != nil {
+		battery := *d.Battery
+		snapshot.Battery = &battery
+	}
+	return snapshot
 }
 
 // GetLastSeen — получить время последнего обнаружения (потокобезопасно)
@@ -281,6 +342,22 @@ func (d *Device) GetParsedValues() map[string]ParsedValue {
 	return result
 }
 
+// HasUsefulDeviceData — проверка наличия сенсорных данных без копирования карты.
+func (d *Device) HasUsefulDeviceData() bool {
+	d.Mu.RLock()
+	defer d.Mu.RUnlock()
+
+	for key, val := range d.ParsedValues {
+		switch key {
+		case "temp", "humidity", "battery", "pressure", "illuminance", "steps":
+			if val.Value != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // GetFDFlat — получить плоский JSON для топика fd (HOMEd стиль)
 func (d *Device) GetFDFlat() map[string]interface{} {
 	d.Mu.RLock()
@@ -314,9 +391,9 @@ func (d *Device) GetExposeList() []DeviceExpose {
 
 	// Фиксированный порядок полей (чтобы набор exposes не менялся местами)
 	exposeOrder := []string{"temp", "humidity", "battery", "steps", "voltage", "pressure", "illuminance"}
-	
+
 	exposes := make([]DeviceExpose, 0, 1+len(exposeOrder))
-	
+
 	// RSSI всегда первый
 	exposes = append(exposes, DeviceExpose{
 		Type:     "sensor",
@@ -365,11 +442,11 @@ func (d *Device) GetExposeList() []DeviceExpose {
 				if expose.Unit == "" {
 					expose.Unit = "lx"
 				}
-   case "steps":
-	   expose.Name = "Steps"
-	   if expose.Unit == "" {
-	  	 expose.Unit = "steps"
-	   }
+			case "steps":
+				expose.Name = "Steps"
+				if expose.Unit == "" {
+					expose.Unit = "steps"
+				}
 			}
 
 			exposes = append(exposes, expose)
